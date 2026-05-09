@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "analyze-project"
-version = "0.1.0"
-description = "Static Python project analyzer with CLI summaries, graphs, and JSON output."
+version = "0.1.1"
+description = "Static Python codebase walkthrough generator for onboarding developers."
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 authors = [
   { name = "aetsr" },
 ]
-keywords = ["analysis", "ast", "cli", "codebase", "python", "static-analysis"]
+keywords = ["analysis", "ast", "cli", "codebase", "onboarding", "python", "static-analysis", "walkthrough"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
@@ -29,6 +29,7 @@ classifiers = [
 dependencies = [
   "matplotlib>=3.8",
   "networkx>=3.2",
+  "tomli>=2.0; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]

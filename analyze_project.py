@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import configparser
 from collections import defaultdict
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
@@ -20,7 +21,13 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - exercised on Python 3.9/3.10
+    import tomli as tomllib
 
 import matplotlib
 
@@ -39,6 +46,7 @@ SKIP_DIRS = {
     '.venv', 'venv', 'env', '__pycache__', '.git', 'node_modules',
     '.idea', '.vscode', 'dist', 'build', 'eggs', '.eggs',
     'migrations', '.pytest_cache', '.mypy_cache', '.tox',
+    'analysis_output',
 }
 
 DEFAULT_RECURSIVE = True
@@ -47,11 +55,16 @@ DEFAULT_CALL_TREE_MAX_BR = 6
 DEFAULT_MAX_ENTRY_TREES = 8
 DEFAULT_HOTSPOT_TOP_N = 15
 DEFAULT_MAX_UNRESOLVED_DISPLAY = 20
+DEFAULT_MAX_FILES_WARNING = 1000
 
 OUTPUT_PNG = 'project_analysis.png'
 OUTPUT_CALLS = 'project_call_graph.png'
 OUTPUT_HOTSPOTS = 'project_hotspots.png'
 OUTPUT_JSON = 'project_analysis.json'
+OUTPUT_WALKTHROUGH = 'walkthrough.md'
+OUTPUT_EXECUTION_FLOW = 'execution_flow.json'
+OUTPUT_DECISION_TREE = 'decision_tree.md'
+OUTPUT_DATA_FLOW = 'data_flow.md'
 
 EXIT_INVALID_DIR = 1
 EXIT_NO_PY_FILES = 2
@@ -86,6 +99,22 @@ DICT_METHODS = {
     'setdefault', 'discard', 'add', 'union', 'intersection',
 }
 
+ENTRY_FUNCTION_NAMES = {
+    'main', 'run', 'start', 'serve', 'execute', 'handler', 'lambda_handler',
+}
+STRONG_ENTRY_FUNCTION_NAMES = {'main', 'run', 'start'}
+FRAMEWORK_DECORATORS = {
+    'route', 'get', 'post', 'put', 'patch', 'delete', 'websocket',
+}
+SECRET_NAME_RE = re.compile(
+    r'(token|password|passwd|secret|api[_-]?key|credential|private[_-]?key|auth)',
+    re.IGNORECASE,
+)
+SECRET_ASSIGNMENT_RE = re.compile(
+    r'([A-Za-z_][A-Za-z0-9_]*(?:TOKEN|PASSWORD|PASSWD|SECRET|API_KEY|APIKEY|KEY|CREDENTIAL)[A-Za-z0-9_]*)\s*=\s*([^\s,;]+)',
+    re.IGNORECASE,
+)
+
 
 @dataclass
 class AnalysisWarning:
@@ -112,10 +141,58 @@ class CallSite:
 
 
 @dataclass
+class DecisionInfo:
+    kind: str
+    condition: str
+    line: int
+    true_calls: list[str] = field(default_factory=list)
+    false_calls: list[str] = field(default_factory=list)
+    confidence: str = 'high'
+    evidence: list[str] = field(default_factory=list)
+
+
+@dataclass
+class DataFlowInfo:
+    source: str
+    target: str
+    value: str
+    line: int
+    producer: str | None = None
+    consumer: str | None = None
+    confidence: str = 'high'
+    evidence: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SideEffectInfo:
+    kind: str
+    detail: str
+    line: int
+    confidence: str = 'high'
+    evidence: list[str] = field(default_factory=list)
+
+
+@dataclass
+class FrameworkInfo:
+    kind: str
+    name: str
+    line: int
+    target: str
+    reason: str
+
+
+@dataclass
 class CallableInfo:
     name: str
     line: int
     calls: list[CallSite] = field(default_factory=list)
+    docstring: str | None = None
+    params: list[str] = field(default_factory=list)
+    returns: list[str] = field(default_factory=list)
+    decisions: list[DecisionInfo] = field(default_factory=list)
+    data_flows: list[DataFlowInfo] = field(default_factory=list)
+    side_effects: list[SideEffectInfo] = field(default_factory=list)
+    external_calls: list[CallSite] = field(default_factory=list)
 
 
 @dataclass
@@ -151,6 +228,8 @@ class ParsedModule:
     functions: list[CallableInfo]
     raw_imports: list[ImportRecord]
     lines: int
+    main_guard_calls: list[CallSite] = field(default_factory=list)
+    framework_entries: list[FrameworkInfo] = field(default_factory=list)
     warnings: list[AnalysisWarning] = field(default_factory=list)
 
 
@@ -165,6 +244,8 @@ class ModuleInfo:
     ext_imports: list[str]
     local_deps: set[str] = field(default_factory=set)
     import_bindings: dict[str, ImportBinding] = field(default_factory=dict)
+    main_guard_calls: list[CallSite] = field(default_factory=list)
+    framework_entries: list[FrameworkInfo] = field(default_factory=list)
 
 
 @dataclass
@@ -286,6 +367,77 @@ def _call_name(func_expr):
     return None
 
 
+def _safe_unparse(node):
+    try:
+        return ast.unparse(node)
+    except Exception:
+        return type(node).__name__
+
+
+def _redact_text(value):
+    if value is None:
+        return ''
+    text = str(value)
+    text = SECRET_ASSIGNMENT_RE.sub(lambda match: f"{match.group(1)}=***", text)
+    if '=***' in text:
+        return text
+    stripped = text.strip('"\'')
+    is_env_name = bool(re.match(r'^[A-Z][A-Z0-9_]*$', stripped))
+    is_phrase = bool(re.search(r'\s', stripped))
+    if SECRET_NAME_RE.search(stripped) and not is_env_name and not is_phrase:
+        return '***'
+    return text
+
+
+def _is_sensitive_name(name):
+    return bool(name and SECRET_NAME_RE.search(name))
+
+
+def _string_constant(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return _redact_text(node.value)
+    return None
+
+
+def _target_names(target):
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, ast.Attribute):
+        return [_safe_unparse(target)]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names = []
+        for item in target.elts:
+            names.extend(_target_names(item))
+        return names
+    return []
+
+
+def _iter_nodes_without_nested(nodes):
+    nested = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+
+    def visit(node):
+        if isinstance(node, nested):
+            return
+        yield node
+        for child in ast.iter_child_nodes(node):
+            yield from visit(child)
+
+    for item in nodes:
+        yield from visit(item)
+
+
+def _collect_call_names(nodes):
+    calls = []
+    seen = set()
+    for node in _iter_nodes_without_nested(nodes):
+        if isinstance(node, ast.Call):
+            name = _call_name(node.func)
+            if name and name not in seen:
+                seen.add(name)
+                calls.append(name)
+    return calls
+
+
 def _normalize_instance_call(name, instance_bindings):
     if not name or '.' not in name:
         return name
@@ -369,6 +521,356 @@ def _extract_call_sites(func_node):
     return call_sites
 
 
+def _mode_from_open_call(node):
+    if len(node.args) >= 2:
+        mode = _string_constant(node.args[1])
+        if mode:
+            return mode
+    for keyword in node.keywords:
+        if keyword.arg == 'mode':
+            mode = _string_constant(keyword.value)
+            if mode:
+                return mode
+    return 'r'
+
+
+def _detail_from_first_arg(node):
+    if not node.args:
+        return ''
+    value = _string_constant(node.args[0])
+    if value is not None:
+        return value
+    return _redact_text(_safe_unparse(node.args[0]))
+
+
+def _side_effect_for_call(name, node):
+    if not name:
+        return None
+    lower = name.lower()
+
+    if name == 'open' or lower.endswith('.open'):
+        mode = _mode_from_open_call(node)
+        kind = 'file_write' if any(flag in mode for flag in ('w', 'a', '+', 'x')) else 'file_read'
+        detail = _detail_from_first_arg(node) or f'mode={mode}'
+        return SideEffectInfo(
+            kind=kind,
+            detail=_redact_text(detail),
+            line=node.lineno,
+            evidence=[f'calls {name}() with mode {mode!r}'],
+        )
+
+    if lower.endswith(('.read_text', '.read_bytes', '.readlines', '.readline')):
+        return SideEffectInfo(
+            kind='file_read',
+            detail=name,
+            line=node.lineno,
+            evidence=[f'calls {name}()'],
+        )
+
+    if lower.endswith(('.write_text', '.write_bytes', '.write', '.writelines')):
+        return SideEffectInfo(
+            kind='file_write',
+            detail=name,
+            line=node.lineno,
+            evidence=[f'calls {name}()'],
+        )
+
+    if lower.startswith(('requests.', 'httpx.', 'urllib.request.')) or 'aiohttp' in lower:
+        return SideEffectInfo(
+            kind='network_request',
+            detail=name,
+            line=node.lineno,
+            evidence=[f'calls {name}()'],
+        )
+
+    if lower.startswith('subprocess.') or lower in {'popen', 'system'} or lower.endswith('.system'):
+        return SideEffectInfo(
+            kind='subprocess',
+            detail=name,
+            line=node.lineno,
+            evidence=[f'calls {name}()'],
+        )
+
+    if lower.endswith(('.execute', '.executemany', '.cursor')) or lower.startswith(
+        ('sqlite3.', 'psycopg2.', 'sqlalchemy.', 'pymongo.', 'redis.')
+    ):
+        return SideEffectInfo(
+            kind='database',
+            detail=name,
+            line=node.lineno,
+            evidence=[f'calls {name}()'],
+        )
+
+    if name in {'os.getenv', 'getenv'} or name.startswith('os.environ'):
+        detail = _detail_from_first_arg(node) or name
+        if _is_sensitive_name(detail):
+            detail = f'{detail}=***'
+        return SideEffectInfo(
+            kind='env_var',
+            detail=_redact_text(detail),
+            line=node.lineno,
+            evidence=[f'calls {name}()'],
+        )
+
+    if name == 'print' or lower.startswith('logging.') or lower.endswith(('.info', '.warning', '.error', '.debug')):
+        return SideEffectInfo(
+            kind='print_log',
+            detail=name,
+            line=node.lineno,
+            evidence=[f'calls {name}()'],
+        )
+
+    if any(token in lower for token in ('notify', 'notification', 'telegram', 'email', 'smtp')):
+        return SideEffectInfo(
+            kind='notification',
+            detail=name,
+            line=node.lineno,
+            confidence='medium',
+            evidence=[f'call name suggests notification: {name}()'],
+        )
+
+    return None
+
+
+def _env_side_effect_for_subscript(node):
+    value_name = _safe_unparse(node.value)
+    if value_name != 'os.environ':
+        return None
+    detail = _safe_unparse(node.slice)
+    if isinstance(node.slice, ast.Constant):
+        detail = str(node.slice.value)
+    if _is_sensitive_name(detail):
+        detail = f'{detail}=***'
+    return SideEffectInfo(
+        kind='env_var',
+        detail=_redact_text(detail),
+        line=getattr(node, 'lineno', 0),
+        evidence=['reads os.environ[...]'],
+    )
+
+
+def _return_descriptions(func_node):
+    returns = []
+    seen = set()
+    for node in _iter_nodes_without_nested(func_node.body):
+        if isinstance(node, ast.Return) and node.value is not None:
+            value = _redact_text(_safe_unparse(node.value))
+            if value not in seen:
+                seen.add(value)
+                returns.append(value)
+    return returns
+
+
+def _extract_decisions(func_node):
+    decisions = []
+    for node in _iter_nodes_without_nested(func_node.body):
+        if isinstance(node, ast.If):
+            condition = _redact_text(_safe_unparse(node.test))
+            evidence = ['AST if statement']
+            if any(token in condition.lower() for token in ('arg', 'config', 'env', 'os.environ')):
+                evidence.append('condition references args/config/env')
+            decisions.append(
+                DecisionInfo(
+                    kind='if',
+                    condition=condition,
+                    line=node.lineno,
+                    true_calls=_collect_call_names(node.body),
+                    false_calls=_collect_call_names(node.orelse),
+                    evidence=evidence,
+                )
+            )
+        elif isinstance(node, ast.Try):
+            handler_names = [
+                _safe_unparse(handler.type) if handler.type is not None else 'Exception'
+                for handler in node.handlers
+            ]
+            decisions.append(
+                DecisionInfo(
+                    kind='try',
+                    condition=f"try/except handles {', '.join(handler_names) or 'exceptions'}",
+                    line=node.lineno,
+                    true_calls=_collect_call_names(node.body),
+                    false_calls=[
+                        call
+                        for handler in node.handlers
+                        for call in _collect_call_names(handler.body)
+                    ],
+                    evidence=['AST try/except statement'],
+                )
+            )
+    return decisions
+
+
+def _extract_data_flows(func_node):
+    flows = []
+    producers = {}
+    seen = set()
+
+    def record_consumed_args(call_node, consumer):
+        if not consumer:
+            return
+        for arg in call_node.args:
+            if isinstance(arg, ast.Name) and arg.id in producers:
+                producer, produced_line = producers[arg.id]
+                key = ('consume', arg.id, producer, consumer, call_node.lineno)
+                if key in seen:
+                    continue
+                seen.add(key)
+                flows.append(
+                    DataFlowInfo(
+                        source=producer,
+                        target=consumer,
+                        value=arg.id,
+                        producer=producer,
+                        consumer=consumer,
+                        line=call_node.lineno,
+                        evidence=[
+                            f'{arg.id} produced at line {produced_line}',
+                            f'{arg.id} passed into {consumer}()',
+                        ],
+                    )
+                )
+
+    for node in _iter_nodes_without_nested(func_node.body):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            value = node.value if isinstance(node, ast.Assign) else node.value
+            if isinstance(value, ast.Call):
+                producer = _call_name(value.func)
+                record_consumed_args(value, producer)
+                if producer:
+                    targets = []
+                    if isinstance(node, ast.Assign):
+                        for target in node.targets:
+                            targets.extend(_target_names(target))
+                    else:
+                        targets.extend(_target_names(node.target))
+                    for target in targets:
+                        producers[target] = (producer, node.lineno)
+                        key = ('produce', target, producer, node.lineno)
+                        if key not in seen:
+                            seen.add(key)
+                            flows.append(
+                                DataFlowInfo(
+                                    source=producer,
+                                    target=target,
+                                    value=target,
+                                    producer=producer,
+                                    line=node.lineno,
+                                    evidence=[f'{target} assigned from {producer}()'],
+                                )
+                            )
+            continue
+
+        if isinstance(node, ast.Call):
+            record_consumed_args(node, _call_name(node.func))
+    return flows
+
+
+def _extract_callable_analysis(func_node):
+    calls = _extract_call_sites(func_node)
+    external_calls = []
+    side_effects = []
+    seen_external = set()
+    seen_effects = set()
+
+    for node in _iter_nodes_without_nested(func_node.body):
+        if isinstance(node, ast.Call):
+            name = _call_name(node.func)
+            if name and name not in seen_external:
+                seen_external.add(name)
+                external_calls.append(CallSite(name, node.lineno))
+            effect = _side_effect_for_call(name, node)
+            if effect:
+                key = (effect.kind, effect.detail, effect.line)
+                if key not in seen_effects:
+                    seen_effects.add(key)
+                    side_effects.append(effect)
+        elif isinstance(node, ast.Subscript):
+            effect = _env_side_effect_for_subscript(node)
+            if effect:
+                key = (effect.kind, effect.detail, effect.line)
+                if key not in seen_effects:
+                    seen_effects.add(key)
+                    side_effects.append(effect)
+
+    params = [arg.arg for arg in func_node.args.args]
+    if getattr(func_node.args, 'posonlyargs', None):
+        params = [arg.arg for arg in func_node.args.posonlyargs] + params
+    params.extend(arg.arg for arg in func_node.args.kwonlyargs)
+
+    return {
+        'calls': calls,
+        'docstring': ast.get_docstring(func_node),
+        'params': params,
+        'returns': _return_descriptions(func_node),
+        'decisions': _extract_decisions(func_node),
+        'data_flows': _extract_data_flows(func_node),
+        'side_effects': side_effects,
+        'external_calls': external_calls,
+    }
+
+
+def _is_main_guard(test):
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+        return False
+    if not isinstance(test.ops[0], ast.Eq):
+        return False
+    left = _safe_unparse(test.left)
+    right = _safe_unparse(test.comparators[0]).strip('"\'')
+    return left == '__name__' and right == '__main__'
+
+
+def _extract_main_guard_calls(tree):
+    calls = []
+    for node in ast.iter_child_nodes(tree):
+        if isinstance(node, ast.If) and _is_main_guard(node.test):
+            calls.extend(CallSite(name, node.lineno) for name in _collect_call_names(node.body))
+    return calls
+
+
+def _extract_framework_entries(tree):
+    entries = []
+    app_names = set()
+
+    for node in ast.iter_child_nodes(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            call = _call_name(node.value.func)
+            if call and call.split('.')[-1] in {'FastAPI', 'Flask'}:
+                for target in node.targets:
+                    for name in _target_names(target):
+                        app_names.add(name)
+                        entries.append(
+                            FrameworkInfo(
+                                kind=call.split('.')[-1].lower(),
+                                name=name,
+                                line=node.lineno,
+                                target=name,
+                                reason=f'Found {call} application object',
+                            )
+                        )
+
+    for node in ast.iter_child_nodes(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for decorator in node.decorator_list:
+            expr = decorator.func if isinstance(decorator, ast.Call) else decorator
+            name = _call_name(expr)
+            if not name or '.' not in name:
+                continue
+            app_name, _, method = name.partition('.')
+            if app_name in app_names and method in FRAMEWORK_DECORATORS:
+                entries.append(
+                    FrameworkInfo(
+                        kind='route',
+                        name=node.name,
+                        line=node.lineno,
+                        target=f'{app_name}.{method}',
+                        reason=f'Found framework route decorator @{name}',
+                    )
+                )
+    return entries
+
+
 def _base_names(class_node):
     bases = []
     for base in class_node.bases:
@@ -420,6 +922,8 @@ def analyze_file(filepath):
     classes = []
     functions = []
     raw_imports = []
+    main_guard_calls = _extract_main_guard_calls(tree)
+    framework_entries = _extract_framework_entries(tree)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -454,11 +958,19 @@ def analyze_file(filepath):
             methods = []
             for child in ast.iter_child_nodes(node):
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    analysis = _extract_callable_analysis(child)
                     methods.append(
                         CallableInfo(
                             name=child.name,
                             line=child.lineno,
-                            calls=_extract_call_sites(child),
+                            calls=analysis['calls'],
+                            docstring=analysis['docstring'],
+                            params=analysis['params'],
+                            returns=analysis['returns'],
+                            decisions=analysis['decisions'],
+                            data_flows=analysis['data_flows'],
+                            side_effects=analysis['side_effects'],
+                            external_calls=analysis['external_calls'],
                         )
                     )
             classes.append(
@@ -470,11 +982,19 @@ def analyze_file(filepath):
                 )
             )
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            analysis = _extract_callable_analysis(node)
             functions.append(
                 CallableInfo(
                     name=node.name,
                     line=node.lineno,
-                    calls=_extract_call_sites(node),
+                    calls=analysis['calls'],
+                    docstring=analysis['docstring'],
+                    params=analysis['params'],
+                    returns=analysis['returns'],
+                    decisions=analysis['decisions'],
+                    data_flows=analysis['data_flows'],
+                    side_effects=analysis['side_effects'],
+                    external_calls=analysis['external_calls'],
                 )
             )
 
@@ -483,6 +1003,8 @@ def analyze_file(filepath):
         functions=functions,
         raw_imports=raw_imports,
         lines=lines,
+        main_guard_calls=main_guard_calls,
+        framework_entries=framework_entries,
     )
 
 
@@ -624,6 +1146,17 @@ def scan_project(root, recursive=True, exclude_dirs=None, include_globs=None):
     stats.syntax_error_files = sum(
         1 for warning in warnings if warning.code == 'syntax-error'
     )
+    if stats.files_scanned > DEFAULT_MAX_FILES_WARNING:
+        warnings.append(
+            AnalysisWarning(
+                code='large-project',
+                message=(
+                    f'{stats.files_scanned} Python files scanned; use --include-glob '
+                    'or --exclude-dir if the walkthrough is too large.'
+                ),
+                file='.',
+            )
+        )
 
     data = {}
     for filepath in py_files:
@@ -652,6 +1185,8 @@ def scan_project(root, recursive=True, exclude_dirs=None, include_globs=None):
             ext_imports=ext_imports,
             local_deps=local_deps,
             import_bindings=bindings,
+            main_guard_calls=parsed.main_guard_calls,
+            framework_entries=parsed.framework_entries,
         )
 
     return data, warnings, stats
@@ -1267,6 +1802,795 @@ def export_json(data, calls_to, called_by, inheritance, cycles, entry_points,
     print(f"✅  Saved: {output_path}")
 
 
+def _callable_lookup(data):
+    lookup = {}
+    for module_key, info in data.items():
+        for fn in info.functions:
+            lookup[(module_key, fn.name)] = fn
+        for cls in info.classes:
+            lookup[(module_key, cls.name)] = CallableInfo(
+                name=cls.name,
+                line=cls.line,
+                docstring=None,
+                params=[],
+                returns=[],
+            )
+            for method in cls.methods:
+                lookup[(module_key, f'{cls.name}.{method.name}')] = method
+    return lookup
+
+
+def _callable_ref(data, key):
+    module_key, callable_name = key
+    info = data.get(module_key)
+    fn = _callable_lookup(data).get(key)
+    return {
+        'module': module_key,
+        'function': callable_name,
+        'file': info.file if info else module_key,
+        'line': fn.line if fn else None,
+    }
+
+
+def _read_text_if_exists(path, limit=6000):
+    try:
+        text = path.read_text(encoding='utf-8', errors='ignore')
+    except OSError:
+        return ''
+    return _redact_text(text[:limit])
+
+
+def _env_keys_from_text(text):
+    keys = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#') or '=' not in stripped:
+            continue
+        key = stripped.split('=', 1)[0].strip()
+        if key and re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', key):
+            keys.append(f'{key}=***')
+    return keys
+
+
+def collect_project_context(root):
+    root_path = Path(root)
+    context = {
+        'readme_excerpt': '',
+        'env_vars': [],
+        'config_files': [],
+        'dependencies': [],
+        'metadata_files': [],
+    }
+
+    for readme_name in ('README.md', 'README.rst', 'README.txt'):
+        readme_path = root_path / readme_name
+        if readme_path.exists():
+            context['readme_excerpt'] = _read_text_if_exists(readme_path, limit=3000)
+            context['metadata_files'].append(readme_name)
+            break
+
+    for env_name in ('.env.example', '.env'):
+        env_path = root_path / env_name
+        if env_path.exists():
+            context['env_vars'].extend(_env_keys_from_text(_read_text_if_exists(env_path)))
+            context['metadata_files'].append(env_name)
+
+    for config_name in ('config.py', 'settings.py'):
+        config_path = root_path / config_name
+        if config_path.exists():
+            context['config_files'].append(config_name)
+
+    requirements_path = root_path / 'requirements.txt'
+    if requirements_path.exists():
+        deps = []
+        for line in _read_text_if_exists(requirements_path).splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith('#'):
+                deps.append(_redact_text(stripped))
+        context['dependencies'] = deps[:30]
+        context['metadata_files'].append('requirements.txt')
+
+    pyproject_path = root_path / 'pyproject.toml'
+    if pyproject_path.exists():
+        context['metadata_files'].append('pyproject.toml')
+
+    return context
+
+
+def _first_readme_sentence(readme_excerpt):
+    if not readme_excerpt:
+        return ''
+    lines = [line.strip('# ').strip() for line in readme_excerpt.splitlines()]
+    lines = [line for line in lines if line]
+    if not lines:
+        return ''
+    first = lines[0]
+    if len(lines) > 1 and len(first) < 25:
+        first = f'{first}: {lines[1]}'
+    return _redact_text(first[:240])
+
+
+def infer_project_purpose(project_name, data, context):
+    evidence = []
+    readme_sentence = _first_readme_sentence(context.get('readme_excerpt', ''))
+    if readme_sentence:
+        evidence.append('README excerpt')
+        return {
+            'text': readme_sentence,
+            'confidence': 'high',
+            'evidence': evidence,
+        }
+
+    deps = {dep.lower() for dep in context.get('dependencies', [])}
+    all_functions = [fn.name for info in data.values() for fn in info.functions]
+    names = ' '.join(all_functions).lower()
+    if any('fastapi' in dep or 'flask' in dep for dep in deps):
+        evidence.append('web framework dependency')
+        return {
+            'text': 'This appears to be a Python web service or API application.',
+            'confidence': 'medium',
+            'evidence': evidence,
+        }
+    if any(token in names for token in ('fetch', 'scrape', 'request', 'notify', 'send')):
+        evidence.append('function naming patterns')
+        return {
+            'text': 'This appears to retrieve data, process it, and produce notifications or output.',
+            'confidence': 'medium',
+            'evidence': evidence,
+        }
+    return {
+        'text': f'{project_name} appears to be a Python codebase with statically discovered functions and modules.',
+        'confidence': 'low',
+        'evidence': ['fallback project structure heuristic'],
+    }
+
+
+def _parse_pyproject_console_scripts(root):
+    pyproject = Path(root) / 'pyproject.toml'
+    if not pyproject.exists():
+        return []
+    try:
+        with pyproject.open('rb') as handle:
+            parsed = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return []
+    scripts = parsed.get('project', {}).get('scripts', {})
+    return [
+        {
+            'script': name,
+            'target': target,
+            'source': 'pyproject.toml',
+            'reason': 'Found in pyproject.toml project.scripts',
+        }
+        for name, target in scripts.items()
+    ]
+
+
+def _parse_setup_cfg_console_scripts(root):
+    setup_cfg = Path(root) / 'setup.cfg'
+    if not setup_cfg.exists():
+        return []
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(setup_cfg, encoding='utf-8')
+    except configparser.Error:
+        return []
+    if not parser.has_section('options.entry_points'):
+        return []
+    raw = parser.get('options.entry_points', 'console_scripts', fallback='')
+    scripts = []
+    for line in raw.splitlines():
+        if '=' not in line:
+            continue
+        name, target = [part.strip() for part in line.split('=', 1)]
+        scripts.append(
+            {
+                'script': name,
+                'target': target,
+                'source': 'setup.cfg',
+                'reason': 'Found in setup.cfg console_scripts',
+            }
+        )
+    return scripts
+
+
+def _parse_setup_py_console_scripts(root):
+    setup_py = Path(root) / 'setup.py'
+    if not setup_py.exists():
+        return []
+    text = _read_text_if_exists(setup_py)
+    scripts = []
+    for match in re.finditer(r'([A-Za-z0-9_.-]+)\s*=\s*([A-Za-z0-9_.]+:[A-Za-z0-9_.]+)', text):
+        scripts.append(
+            {
+                'script': match.group(1),
+                'target': match.group(2),
+                'source': 'setup.py',
+                'reason': 'Found setup.py console_scripts-like entry',
+            }
+        )
+    return scripts
+
+
+def _console_scripts(root):
+    return (
+        _parse_pyproject_console_scripts(root)
+        + _parse_setup_cfg_console_scripts(root)
+        + _parse_setup_py_console_scripts(root)
+    )
+
+
+def _target_to_callable_key(target, data):
+    if ':' not in target:
+        return None
+    module_name, callable_name = target.split(':', 1)
+    callable_name = callable_name.split('.', 1)[0]
+    import_name_to_key = {
+        _import_name_for_module(module_key): module_key
+        for module_key in data
+    }
+    module_key = import_name_to_key.get(module_name)
+    if not module_key:
+        return None
+    if (module_key, callable_name) in _callable_lookup(data):
+        return module_key, callable_name
+    return None
+
+
+def _entry_command(entry):
+    kind = entry.get('kind')
+    module_key = entry.get('module')
+    file = entry.get('file')
+    if kind == 'console_script':
+        return entry.get('script')
+    if kind == 'main_guard':
+        return f'python {file}'
+    if kind == 'framework_app':
+        app_name = entry.get('name')
+        if entry.get('framework') == 'flask':
+            return f'flask --app {_import_name_for_module(module_key)} run'
+        return f'uvicorn {_import_name_for_module(module_key)}:{app_name}'
+    return f'python -m {_import_name_for_module(module_key)}'
+
+
+def discover_onboarding_entry_points(root, data, entry_filter=None):
+    lookup = _callable_lookup(data)
+    entries = []
+    seen = set()
+
+    def add_entry(kind, key, rank, reason, confidence='medium', evidence=None, extra=None):
+        module_key, callable_name = key
+        fn = lookup.get(key)
+        info = data.get(module_key)
+        if not fn or not info:
+            return
+        dedupe = (module_key, callable_name)
+        if dedupe in seen:
+            return
+        seen.add(dedupe)
+        entry = {
+            'kind': kind,
+            'module': module_key,
+            'name': callable_name,
+            'file': info.file,
+            'line': fn.line,
+            'rank': rank,
+            'reason': reason,
+            'confidence': confidence,
+            'evidence': evidence or [reason],
+        }
+        if extra:
+            entry.update(extra)
+        entry['command'] = _entry_command(entry)
+        entries.append(entry)
+
+    for script in _console_scripts(root):
+        key = _target_to_callable_key(script['target'], data)
+        if key:
+            add_entry(
+                'console_script',
+                key,
+                1,
+                script['reason'],
+                confidence='high',
+                evidence=[script['source'], f"{script['script']} = {script['target']}"],
+                extra={'script': script['script'], 'target': script['target']},
+            )
+
+    for module_key, info in data.items():
+        for call in info.main_guard_calls:
+            head = call.name.split('.', 1)[0]
+            key = (module_key, head)
+            if key in lookup:
+                add_entry(
+                    'main_guard',
+                    key,
+                    2,
+                    'Found under if __name__ == "__main__"',
+                    confidence='high',
+                    evidence=[f'{info.file}:{call.line}', f'calls {call.name}()'],
+                )
+
+    for module_key, info in data.items():
+        for framework in info.framework_entries:
+            if framework.kind in {'fastapi', 'flask'}:
+                entry = {
+                    'kind': 'framework_app',
+                    'framework': framework.kind,
+                    'module': module_key,
+                    'name': framework.name,
+                    'file': info.file,
+                    'line': framework.line,
+                    'rank': 3,
+                    'reason': framework.reason,
+                    'confidence': 'high',
+                    'evidence': [f'{info.file}:{framework.line}', framework.reason],
+                }
+                entry['command'] = _entry_command(entry)
+                dedupe = (module_key, framework.name, 'framework_app')
+                if dedupe not in seen:
+                    seen.add(dedupe)
+                    entries.append(entry)
+            elif framework.kind == 'route':
+                key = (module_key, framework.name)
+                if key in lookup:
+                    add_entry(
+                        'framework_route',
+                        key,
+                        3,
+                        framework.reason,
+                        confidence='high',
+                        evidence=[f'{info.file}:{framework.line}', framework.target],
+                    )
+
+    for key, fn in lookup.items():
+        if fn.name in ENTRY_FUNCTION_NAMES:
+            rank = 4 if fn.name in STRONG_ENTRY_FUNCTION_NAMES else 5
+            add_entry(
+                'function_name',
+                key,
+                rank,
+                'Function name matches common entry point pattern',
+                confidence='medium',
+                evidence=[f'function name: {fn.name}'],
+            )
+
+    def matches_filter(entry):
+        if not entry_filter:
+            return True
+        haystacks = {
+            entry['name'],
+            f"{entry['module']}::{entry['name']}",
+            f"{entry['module']}.{entry['name']}",
+            f"{entry['file']}::{entry['name']}",
+        }
+        return entry_filter in haystacks
+
+    entries = [entry for entry in entries if matches_filter(entry)]
+    return sorted(entries, key=lambda item: (item['rank'], item['file'], item['line'] or 0))
+
+
+def infer_callable_purpose(fn):
+    evidence = []
+    if fn.docstring:
+        first_line = _redact_text(fn.docstring.strip().splitlines()[0])
+        return first_line, 'high', ['docstring']
+
+    name = fn.name.lower()
+    patterns = [
+        (('load', 'read', 'settings', 'config', 'env'), 'loads configuration or input data'),
+        (('fetch', 'request', 'scrape', 'download'), 'retrieves data from an external source'),
+        (('parse', 'transform', 'normalize', 'process', 'filter'), 'processes or transforms data'),
+        (('save', 'write', 'export'), 'writes output or persists results'),
+        (('notify', 'send', 'email', 'telegram'), 'sends a notification or message'),
+        (('validate', 'check'), 'validates input or state'),
+        (('main', 'run', 'start', 'handler'), 'coordinates the main application flow'),
+    ]
+    for needles, purpose in patterns:
+        if any(needle in name for needle in needles):
+            evidence.append(f'function name: {fn.name}')
+            return purpose, 'medium', evidence
+
+    if fn.side_effects:
+        kinds = ', '.join(sorted({effect.kind for effect in fn.side_effects}))
+        return f'performs {kinds} side effects', 'medium', ['side effect analysis']
+    if fn.calls:
+        return 'coordinates local function calls', 'low', ['local call graph']
+    return 'contains project logic; purpose could not be inferred precisely', 'low', ['fallback heuristic']
+
+
+def _format_side_effect(effect):
+    detail = _redact_text(effect.detail)
+    location = f'line {effect.line}' if effect.line else 'unknown line'
+    return f'{effect.kind}: {detail} ({location})'
+
+
+def _flow_node(data, key, step, flags=None):
+    flags = flags or {}
+    lookup = _callable_lookup(data)
+    fn = lookup.get(key)
+    info = data.get(key[0])
+    if not fn or not info:
+        return None
+    purpose, confidence, evidence = infer_callable_purpose(fn)
+    evidence = evidence + flags.get('evidence', [])
+    decisions = [
+        {
+            'kind': decision.kind,
+            'condition': decision.condition,
+            'line': decision.line,
+            'true_calls': decision.true_calls,
+            'false_calls': decision.false_calls,
+            'confidence': decision.confidence,
+            'evidence': decision.evidence,
+        }
+        for decision in fn.decisions
+    ]
+    return {
+        'step': step,
+        'module': key[0],
+        'function': key[1],
+        'file': info.file,
+        'line': fn.line,
+        'purpose': purpose,
+        'inputs': fn.params,
+        'outputs': fn.returns,
+        'side_effects': [_format_side_effect(effect) for effect in fn.side_effects],
+        'external_calls': [call.name for call in fn.external_calls if call.name],
+        'calls': [],
+        'decisions': decisions,
+        'data_flows': [
+            {
+                'source': flow.source,
+                'target': flow.target,
+                'value': flow.value,
+                'line': flow.line,
+                'producer': flow.producer,
+                'consumer': flow.consumer,
+                'confidence': flow.confidence,
+                'evidence': flow.evidence,
+            }
+            for flow in fn.data_flows
+        ],
+        'confidence': flags.get('confidence', confidence),
+        'evidence': evidence,
+        'recursion_detected': flags.get('recursion_detected', False),
+        'repeated': flags.get('repeated', False),
+        'truncated': flags.get('truncated', False),
+    }
+
+
+def build_execution_flow_for_entry(entry, data, calls_to, max_depth, max_branches):
+    if entry.get('kind') == 'framework_app':
+        return []
+
+    root_key = (entry['module'], entry['name'])
+    flow = []
+    expanded = set()
+    step_counter = {'value': 0}
+
+    def add_node(key, depth, stack):
+        if depth < 0:
+            return
+        step_counter['value'] += 1
+        if key in stack:
+            node = _flow_node(
+                data,
+                key,
+                step_counter['value'],
+                flags={
+                    'confidence': 'high',
+                    'recursion_detected': True,
+                    'evidence': ['recursion detected in local call graph'],
+                },
+            )
+            if node:
+                flow.append(node)
+            return
+        if key in expanded:
+            node = _flow_node(
+                data,
+                key,
+                step_counter['value'],
+                flags={
+                    'confidence': 'high',
+                    'repeated': True,
+                    'evidence': ['repeated function collapsed'],
+                },
+            )
+            if node:
+                flow.append(node)
+            return
+
+        expanded.add(key)
+        local_calls = calls_to.get(key, [])
+        shown_calls = local_calls[:max_branches]
+        node = _flow_node(
+            data,
+            key,
+            step_counter['value'],
+            flags={'truncated': len(local_calls) > max_branches},
+        )
+        if not node:
+            return
+        node['calls'] = [_callable_ref(data, child) for child in shown_calls]
+        flow.append(node)
+        for child in shown_calls:
+            add_node(child, depth - 1, stack | {key})
+
+    add_node(root_key, max_depth, set())
+    return flow
+
+
+def _flatten_report_nodes(report):
+    for entry in report['entry_points']:
+        for node in entry.get('flow', []):
+            yield entry, node
+
+
+def build_onboarding_report(root, project_name, data, calls_to, max_depth,
+                            max_branches, entry_filter=None):
+    context = collect_project_context(root)
+    purpose = infer_project_purpose(project_name, data, context)
+    entry_points = discover_onboarding_entry_points(root, data, entry_filter=entry_filter)
+    limitations = [
+        'Static analysis does not execute the target project.',
+        'Dynamic imports, monkey patching, runtime dispatch, and complex data flow may be incomplete.',
+        'External library behavior is summarized as side effects instead of expanded into the local call tree.',
+    ]
+    if not entry_points:
+        limitations.append('No strong entry point was discovered; inspect modules manually.')
+
+    for entry in entry_points:
+        entry['flow'] = build_execution_flow_for_entry(
+            entry,
+            data,
+            calls_to,
+            max_depth=max_depth,
+            max_branches=max_branches,
+        )
+
+    return {
+        'project': project_name,
+        'root': root,
+        'purpose': purpose,
+        'context': context,
+        'entry_points': entry_points,
+        'limitations': limitations,
+    }
+
+
+def _md_list(items, fallback='None detected.'):
+    if not items:
+        return f'- {fallback}\n'
+    return ''.join(f'- {_redact_text(item)}\n' for item in items)
+
+
+def _location(file, line):
+    return f'{file}:{line}' if line else file
+
+
+def render_execution_walkthrough(report):
+    lines = ['## Execution Walkthrough', '']
+    if not report['entry_points']:
+        lines.extend(['No entry point was discovered.', ''])
+        return '\n'.join(lines)
+
+    for entry in report['entry_points']:
+        lines.extend([
+            f"### Entry point: {entry['name']}()",
+            '',
+            f"Location: {_location(entry['file'], entry.get('line'))}",
+            f"Reason: {entry['reason']}",
+            f"Confidence: {entry['confidence']}",
+            '',
+        ])
+        if entry.get('kind') == 'framework_app':
+            lines.extend([
+                f"This framework application object starts via: `{entry['command']}`.",
+                '',
+            ])
+            continue
+        for node in entry.get('flow', []):
+            flags = []
+            if node.get('recursion_detected'):
+                flags.append('recursion detected')
+            if node.get('repeated'):
+                flags.append('repeated function collapsed')
+            if node.get('truncated'):
+                flags.append('calls truncated by max branch limit')
+            suffix = f" ({', '.join(flags)})" if flags else ''
+            lines.extend([
+                f"Step {node['step']} - {node['function']}(){suffix}",
+                f"Location: {_location(node['file'], node['line'])}",
+                f"Purpose: {node['purpose']}",
+                f"Confidence: {node['confidence']}",
+                f"Evidence: {', '.join(node['evidence']) or 'None'}",
+                f"Inputs: {', '.join(node['inputs']) or 'None detected'}",
+                f"Outputs: {', '.join(node['outputs']) or 'None detected'}",
+                'Side effects:',
+                _md_list(node['side_effects'], fallback='None detected.').rstrip(),
+                'Next local calls:',
+                _md_list(
+                    [f"{call['function']}() at {_location(call['file'], call['line'])}" for call in node['calls']],
+                    fallback='No local project calls detected.',
+                ).rstrip(),
+                '',
+            ])
+    return '\n'.join(lines)
+
+
+def render_decision_tree(report):
+    lines = ['# Decision Tree', '']
+    found = False
+    for _entry, node in _flatten_report_nodes(report):
+        for decision in node.get('decisions', []):
+            found = True
+            lines.extend([
+                f"## {node['function']}() at {_location(node['file'], decision['line'])}",
+                f"Condition: {decision['condition']}",
+                f"Confidence: {decision['confidence']}",
+                f"Evidence: {', '.join(decision['evidence']) or 'AST branch'}",
+                'True branch calls:',
+                _md_list(decision['true_calls'], fallback='No calls detected.').rstrip(),
+                'False/error branch calls:',
+                _md_list(decision['false_calls'], fallback='No calls detected.').rstrip(),
+                '',
+            ])
+    if not found:
+        lines.append('No important if/else or try/except branches were detected in the selected flow.')
+    return '\n'.join(lines) + '\n'
+
+
+def render_data_flow(report):
+    lines = ['# Data Flow', '']
+    found = False
+    for _entry, node in _flatten_report_nodes(report):
+        for flow in node.get('data_flows', []):
+            found = True
+            if flow.get('consumer'):
+                sentence = (
+                    f"`{flow['value']}` is produced by `{flow['producer']}()` and passed into "
+                    f"`{flow['consumer']}()` in `{node['function']}()` at "
+                    f"{_location(node['file'], flow['line'])}."
+                )
+            else:
+                sentence = (
+                    f"`{flow['target']}` is produced by `{flow['producer']}()` in "
+                    f"`{node['function']}()` at {_location(node['file'], flow['line'])}."
+                )
+            lines.extend([
+                f'- {sentence}',
+                f"  Confidence: {flow['confidence']}; evidence: {', '.join(flow['evidence'])}",
+            ])
+    if not found:
+        lines.append('No simple assignment-to-call data flow chain was detected in the selected flow.')
+    return '\n'.join(lines) + '\n'
+
+
+def render_walkthrough(report):
+    purpose = report['purpose']
+    context = report['context']
+    lines = [
+        '# Project Walkthrough',
+        '',
+        '## Project Purpose Guess',
+        '',
+        f"{purpose['text']}",
+        '',
+        f"Confidence: {purpose['confidence']}",
+        f"Evidence: {', '.join(purpose['evidence']) or 'None'}",
+        '',
+        '## How to Run',
+        '',
+    ]
+    commands = []
+    for entry in report['entry_points']:
+        command = entry.get('command')
+        if command and command not in commands:
+            commands.append(command)
+    if commands:
+        lines.extend(f'- `{command}`' for command in commands)
+    else:
+        lines.append('- No confident run command was inferred.')
+    lines.extend(['', '## Entry Points', ''])
+    if report['entry_points']:
+        for index, entry in enumerate(report['entry_points'], start=1):
+            lines.extend([
+                f"### {index}. {entry['file']}::{entry['name']} at {_location(entry['file'], entry.get('line'))}",
+                f"Reason: {entry['reason']}",
+                f"Confidence: {entry['confidence']}",
+                f"Evidence: {', '.join(entry['evidence']) or 'None'}",
+                f"Suggested command: `{entry.get('command', 'unknown')}`",
+                '',
+            ])
+    else:
+        lines.extend(['No entry points were discovered.', ''])
+
+    lines.append(render_execution_walkthrough(report))
+    lines.extend(['## Decision Points', '', render_decision_tree(report).replace('# Decision Tree\n\n', '').rstrip(), ''])
+    lines.extend(['## Data Flow', '', render_data_flow(report).replace('# Data Flow\n\n', '').rstrip(), ''])
+    lines.extend(['## Side Effects', ''])
+    side_effects = []
+    for _entry, node in _flatten_report_nodes(report):
+        for effect in node.get('side_effects', []):
+            side_effects.append(f"{node['function']}() at {_location(node['file'], node['line'])}: {effect}")
+    lines.append(_md_list(side_effects, fallback='No side effects detected in the selected flow.').rstrip())
+    lines.extend(['', '## Final Outcome', ''])
+    if side_effects:
+        lines.append('The program reaches external-visible behavior through the side effects listed above.')
+    elif report['entry_points']:
+        lines.append('The selected entry point completes local Python logic; no external-visible effect was confidently detected statically.')
+    else:
+        lines.append('No final outcome could be inferred because no strong entry point was discovered.')
+    lines.extend(['', '## Context Sources', ''])
+    lines.append(_md_list(context.get('metadata_files', []), fallback='No README/config metadata files detected.').rstrip())
+    if context.get('env_vars'):
+        lines.extend(['', 'Environment variables mentioned:', _md_list(context['env_vars']).rstrip()])
+    lines.extend(['', '## Unknowns / Static Analysis Limits', ''])
+    lines.append(_md_list(report['limitations']).rstrip())
+    return '\n'.join(lines) + '\n'
+
+
+def execution_flow_json(report):
+    return {
+        'project': report['project'],
+        'entry_points': [
+            {
+                'name': entry['name'],
+                'module': entry['module'],
+                'file': entry['file'],
+                'line': entry.get('line'),
+                'reason': entry['reason'],
+                'confidence': entry['confidence'],
+                'evidence': entry['evidence'],
+                'command': entry.get('command'),
+                'flow': entry.get('flow', []),
+            }
+            for entry in report['entry_points']
+        ],
+        'limitations': report['limitations'],
+    }
+
+
+def export_onboarding_report(report, output_dir):
+    outputs = {
+        OUTPUT_WALKTHROUGH: render_walkthrough(report),
+        OUTPUT_DECISION_TREE: render_decision_tree(report),
+        OUTPUT_DATA_FLOW: render_data_flow(report),
+    }
+    for filename, content in outputs.items():
+        output_path = output_dir / filename
+        output_path.write_text(content, encoding='utf-8')
+        print(f"✅  Saved: {output_path}")
+
+    execution_path = output_dir / OUTPUT_EXECUTION_FLOW
+    with execution_path.open('w', encoding='utf-8') as handle:
+        json.dump(execution_flow_json(report), handle, indent=2, ensure_ascii=False)
+    print(f"✅  Saved: {execution_path}")
+
+
+def print_walkthrough_preview(report, output_dir=None):
+    print('PROJECT WALKTHROUGH PREVIEW')
+    print('─' * 74)
+    print(f"Purpose guess ({report['purpose']['confidence']}): {report['purpose']['text']}")
+    if report['entry_points']:
+        print('Top entry points:')
+        for entry in report['entry_points'][:5]:
+            print(
+                f"  - {entry['file']}::{entry['name']} "
+                f"at {_location(entry['file'], entry.get('line'))} "
+                f"[{entry['confidence']}]"
+            )
+            print(f"    reason: {entry['reason']}")
+    else:
+        print('No strong entry point was found.')
+    if output_dir:
+        print(f"\nOutput dir     : {output_dir}")
+        print(f"Walkthrough    : {output_dir / OUTPUT_WALKTHROUGH}")
+    print()
+
+
 ROLE_MIXED = '#4C9BE8'
 ROLE_CLASSES = '#F4A261'
 ROLE_FUNCS = '#2EC4B6'
@@ -1724,8 +3048,8 @@ def _positive_int(value, flag_name):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description=(
-            'Analyze a Python project and export a terminal summary, '
-            'dependency graphs, hotspots chart, and JSON report.'
+            'Analyze a Python project and export an onboarding walkthrough, '
+            'execution flow, decision tree, data flow, graphs, and JSON report.'
         )
     )
     parser.add_argument(
@@ -1743,10 +3067,11 @@ def parse_args(argv=None):
         ),
     )
     parser.add_argument(
-        '--depth',
+        '--depth', '--max-depth',
+        dest='depth',
         type=lambda value: _positive_int(value, '--depth'),
         default=DEFAULT_CALL_TREE_DEPTH,
-        help='Call tree depth limit.',
+        help='Call tree and walkthrough depth limit.',
     )
     parser.add_argument(
         '--max-branches',
@@ -1790,6 +3115,15 @@ def parse_args(argv=None):
         action='store_true',
         help='Show unresolved call examples in the terminal summary.',
     )
+    parser.add_argument(
+        '--entry',
+        default=None,
+        metavar='ENTRYPOINT',
+        help=(
+            'Only generate walkthrough details for a matching entry point, '
+            'for example main, pkg.mod::main, or pkg.mod.main.'
+        ),
+    )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
         '--summary-only',
@@ -1800,6 +3134,11 @@ def parse_args(argv=None):
         '--json-only',
         action='store_true',
         help='Only write project_analysis.json; skip PNG artifacts.',
+    )
+    mode_group.add_argument(
+        '--walkthrough-only',
+        action='store_true',
+        help='Only write onboarding walkthrough, execution flow, decision tree, and data flow reports.',
     )
     return parser.parse_args(argv)
 
@@ -1833,7 +3172,7 @@ def main(argv=None):
 
     calls_to, called_by, inheritance, unresolved_calls, resolved_call_count = build_call_graph(data)
     cycles = find_cycles(data)
-    entry_points = find_entry_points(data, called_by)
+    structural_entry_points = find_entry_points(data, called_by)
     leaves = find_leaves(data, calls_to)
     hotspots = find_hotspots(called_by, args.hotspots)
 
@@ -1855,24 +3194,25 @@ def main(argv=None):
         out_dir = resolve_output_dir(project_name, args.output_dir)
         print(f"    Output dir : {out_dir}\n")
 
-    print_summary(
-        data,
-        root,
-        calls_to,
-        called_by,
-        inheritance,
-        cycles,
-        entry_points,
-        leaves,
-        hotspots,
-        warnings,
-        unresolved_calls,
-        stats,
-        call_tree_depth=args.depth,
-        call_tree_max_branches=args.max_branches,
-        max_entry_trees=args.max_entry_trees,
-        show_unresolved=args.show_unresolved,
-    )
+    if not args.walkthrough_only:
+        print_summary(
+            data,
+            root,
+            calls_to,
+            called_by,
+            inheritance,
+            cycles,
+            structural_entry_points,
+            leaves,
+            hotspots,
+            warnings,
+            unresolved_calls,
+            stats,
+            call_tree_depth=args.depth,
+            call_tree_max_branches=args.max_branches,
+            max_entry_trees=args.max_entry_trees,
+            show_unresolved=args.show_unresolved,
+        )
 
     if args.summary_only:
         return 0
@@ -1887,7 +3227,7 @@ def main(argv=None):
             called_by,
             inheritance,
             cycles,
-            entry_points,
+            structural_entry_points,
             leaves,
             hotspots,
             warnings,
@@ -1895,6 +3235,25 @@ def main(argv=None):
             stats,
             out_dir / OUTPUT_JSON,
         )
+        print(f"\nOutput dir  : {out_dir}")
+        print(f"JSON report : {out_dir / OUTPUT_JSON}\n")
+        return 0
+
+    onboarding_report = build_onboarding_report(
+        root,
+        project_name,
+        data,
+        calls_to,
+        max_depth=args.depth,
+        max_branches=args.max_branches,
+        entry_filter=args.entry,
+    )
+    print_walkthrough_preview(onboarding_report, out_dir)
+    export_onboarding_report(onboarding_report, out_dir)
+
+    if args.walkthrough_only:
+        print(f"\nOutput dir  : {out_dir}")
+        print(f"Walkthrough : {out_dir / OUTPUT_WALKTHROUGH}\n")
         return 0
 
     draw_module_graph(data, out_dir / OUTPUT_PNG, project_name)
@@ -1906,7 +3265,7 @@ def main(argv=None):
         called_by,
         inheritance,
         cycles,
-        entry_points,
+        structural_entry_points,
         leaves,
         hotspots,
         warnings,
@@ -1914,6 +3273,8 @@ def main(argv=None):
         stats,
         out_dir / OUTPUT_JSON,
     )
+    print(f"\nOutput dir  : {out_dir}")
+    print(f"Walkthrough : {out_dir / OUTPUT_WALKTHROUGH}\n")
     return 0
 
 

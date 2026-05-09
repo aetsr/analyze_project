@@ -1,14 +1,21 @@
 # analyze_project
 
-`analyze_project` is a single-file Python utility for statically inspecting a Python codebase and exporting:
+`analyze-project` helps developers understand unfamiliar Python codebases by generating a step-by-step walkthrough, execution flow, decision tree, data flow summary, and dependency graphs.
 
-- A terminal summary of modules, classes, functions, leaves, entry points, hotspots, warnings, and resolved vs unresolved calls
-- A module dependency graph as `project_analysis.png`
-- A cross-module call graph as `project_call_graph.png`
-- A hotspot chart as `project_hotspots.png`
-- A machine-readable report as `project_analysis.json`
+It is designed for onboarding into a project without running the target codebase.
 
-It is designed for quick structural analysis without modifying the target repository.
+## What It Generates
+
+Default runs produce human-readable onboarding reports and the existing technical artifacts:
+
+- `walkthrough.md`: narrative walkthrough for a new developer
+- `execution_flow.json`: structured entry point and execution-flow data
+- `decision_tree.md`: important `if` / `else` / `try` branches
+- `data_flow.md`: simple assignment-to-call data movement
+- `project_analysis.json`: machine-readable structural analysis
+- `project_analysis.png`: module dependency graph
+- `project_call_graph.png`: cross-module call graph when available
+- `project_hotspots.png`: most-called functions and methods when available
 
 ## Requirements
 
@@ -27,7 +34,7 @@ For isolated CLI installs, `pipx` is a good fit:
 pipx install analyze-project
 ```
 
-For a local checkout before publishing to PyPI:
+For a local checkout:
 
 ```bash
 python3 -m venv .venv
@@ -40,7 +47,7 @@ pip install -e .[dev]
 Analyze the current working directory:
 
 ```bash
-analyze-project
+analyze-project .
 ```
 
 Analyze a specific project:
@@ -49,28 +56,22 @@ Analyze a specific project:
 analyze-project /path/to/python-project
 ```
 
-Only generate JSON:
+Only generate onboarding reports and skip graph/chart generation:
+
+```bash
+analyze-project /path/to/python-project --walkthrough-only
+```
+
+Focus on one entry point:
+
+```bash
+analyze-project /path/to/python-project --entry app.main::main
+```
+
+Only generate the backward-compatible JSON report:
 
 ```bash
 analyze-project /path/to/python-project --json-only
-```
-
-Only print the terminal summary:
-
-```bash
-analyze-project /path/to/python-project --summary-only
-```
-
-Show unresolved call examples:
-
-```bash
-analyze-project /path/to/python-project --show-unresolved
-```
-
-Filter scanned files:
-
-```bash
-analyze-project /path/to/python-project --include-glob "pkg/*.py" --exclude-dir generated
 ```
 
 Module execution is also supported:
@@ -79,75 +80,77 @@ Module execution is also supported:
 python -m analyze_project /path/to/python-project
 ```
 
+At the end of a normal run, the terminal prints the output directory and direct `walkthrough.md` path, for example:
+
+```text
+Output dir  : /repo/analysis_output/my_project
+Walkthrough : /repo/analysis_output/my_project/walkthrough.md
+```
+
 ## CLI
 
 ```text
-analyze-project [target] [--output-dir PATH] [--depth N] [--max-branches N] [--max-entry-trees N] [--hotspots N] [--non-recursive] [--include-glob PATTERN] [--exclude-dir NAME] [--show-unresolved] [--summary-only | --json-only]
+analyze-project [target] [--output-dir PATH] [--depth N | --max-depth N] [--max-branches N] [--max-entry-trees N] [--hotspots N] [--non-recursive] [--include-glob PATTERN] [--exclude-dir NAME] [--entry ENTRYPOINT] [--show-unresolved] [--summary-only | --json-only | --walkthrough-only]
 ```
 
 - `target`: Directory to analyze. Defaults to the current working directory.
 - `--output-dir PATH`: Output directory for generated artifacts. Defaults to `./analysis_output/<project_name>/`.
-- `--depth N`: Maximum call tree depth in the terminal summary.
-- `--max-branches N`: Maximum number of call branches shown per tree node.
-- `--max-entry-trees N`: Maximum number of entry-point call trees printed.
+- `--depth N`, `--max-depth N`: Maximum call tree and walkthrough depth.
+- `--max-branches N`: Maximum call-tree branches per node.
+- `--max-entry-trees N`: Maximum number of technical entry-point call trees printed.
 - `--hotspots N`: Number of most-called callables to include.
 - `--non-recursive`: Only analyze Python files in the top-level target directory.
 - `--include-glob PATTERN`: Repeatable relative-path glob filter for `.py` files.
 - `--exclude-dir NAME`: Repeatable directory name to exclude in addition to the built-in skip list.
+- `--entry ENTRYPOINT`: Generate walkthrough details only for a matching entry point.
 - `--show-unresolved`: Print unresolved call examples in the terminal summary.
-- `--summary-only`: Do not write JSON or image artifacts.
-- `--json-only`: Only write `project_analysis.json`; skip image generation.
+- `--summary-only`: Print the technical terminal summary without writing artifacts.
+- `--json-only`: Only write `project_analysis.json`; no walkthrough or Markdown files are written.
+- `--walkthrough-only`: Only write `walkthrough.md`, `execution_flow.json`, `decision_tree.md`, and `data_flow.md`.
 
-## Output files
+## Walkthrough Content
 
-Default runs generate:
+`walkthrough.md` includes:
 
-- `project_analysis.png`
-- `project_call_graph.png`
-- `project_hotspots.png`
-- `project_analysis.json`
+- Project Purpose Guess
+- How to Run
+- Entry Points ranked by confidence and source
+- Execution Walkthrough
+- Decision Points
+- Data Flow
+- Side Effects
+- Final Outcome
+- Unknowns / Static Analysis Limits
 
-When `--json-only` is used, only `project_analysis.json` is written. When `--summary-only` is used, no artifacts are written.
+The analyzer ranks entry points in this order:
 
-## JSON report
+1. `console_scripts` from package metadata
+2. `if __name__ == "__main__"`
+3. FastAPI or Flask app objects and route handlers
+4. `main()`, `run()`, `start()`
+5. `handler()` and `lambda_handler()`
 
-`project_analysis.json` keeps the original top-level analysis sections and adds structured metadata for downstream tooling.
+## Static Analysis Limits
 
-New top-level fields:
+The target project is never executed. The analyzer uses Python AST parsing and metadata inspection, so some behavior cannot be known with certainty.
 
-- `schema_version`
-- `warnings`
-- `stats`
-- `unresolved_calls`
+Known limitations:
 
-The `stats` object currently includes:
+- Dynamic imports, monkey patching, runtime dependency injection, and reflection may be missed.
+- Deep data-flow and alias tracking are intentionally shallow.
+- External library behavior is summarized as side effects instead of expanded into the local execution tree.
+- Unknown object calls may appear as unresolved even when they are valid at runtime.
+- Secrets are redacted from output, but avoid analyzing real `.env` files if you do not want their variable names listed.
 
-- `files_scanned`
-- `files_skipped`
-- `syntax_error_files`
-- `resolved_calls`
-- `unresolved_calls`
-- `cross_module_edges`
+## Security And Secrets
 
-## Resolution behavior
+Values that look like tokens, passwords, API keys, credentials, or secrets are masked in generated reports.
 
-The analyzer now handles these common local patterns more accurately:
+Example:
 
-- `from pkg import submodule`
-- `from pkg.module import symbol`
-- aliased imports
-- nested relative imports
-- package directories with `__init__.py`
-- simple instance tracking such as `svc = Service(); svc.work()`
-- simple module-backed instance tracking such as `obj = module.Factory(); obj.method()`
-
-## Known limitations
-
-- The analysis is static and AST-based; dynamic imports, monkey-patching, and runtime dispatch cannot always be resolved.
-- Deep data-flow and alias tracking are intentionally shallow; only simple same-scope constructor assignments are followed.
-- Re-export-heavy package APIs and `from x import *` cannot be resolved with full precision.
-- Unknown object calls may appear in `unresolved_calls` even when they are valid at runtime.
-- The cross-module call graph and hotspot chart are skipped when the analyzed project does not contain the required edges.
+```text
+TELEGRAM_BOT_TOKEN=***
+```
 
 ## Development
 
@@ -158,19 +161,23 @@ pip install -e .[dev]
 python -m py_compile analyze_project.py tests/test_cli.py
 ruff check .
 pytest
+rm -rf dist build *.egg-info
 python -m build
 python -m twine check dist/*
 ```
 
 ## Publishing
 
-Once the package name has been created on PyPI, the intended install command is:
+Before publishing a new version to PyPI, bump `version` in `pyproject.toml`, clean old build artifacts, build, and upload:
 
 ```bash
-pip install analyze-project
+rm -rf dist build *.egg-info
+python -m build
+python -m twine check dist/*
+python -m twine upload dist/*
 ```
 
-This repository includes a GitHub Actions publishing workflow that is ready for PyPI Trusted Publishing. Configure the PyPI project to trust this GitHub repository, then publish from GitHub Releases or a manual workflow run.
+`0.1.0` cannot be uploaded again once published; use a new version such as `0.1.1`.
 
 ## License
 
