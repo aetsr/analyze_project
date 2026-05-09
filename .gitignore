@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+.DS_Store
+.idea/
+.pytest_cache/
+.ruff_cache/
+.coverage
+build/
+dist/
+*.egg-info/
+analysis_output/
+project_analysis.png
+project_call_graph.png
+project_hotspots.png
+project_analysis.json
